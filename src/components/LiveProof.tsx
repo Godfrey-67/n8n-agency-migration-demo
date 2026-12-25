@@ -52,6 +52,16 @@ const DEFAULT_LEAD = {
   monthlyAdBudget: "5000",
 };
 
+// Fresh +suffix email per visitor so the 10-minute EC2 dedupe cache never
+// collides with a lead submitted by a prior visitor.
+function createUniqueLeadEmail(previous?: string | null) {
+  let next = "";
+  do {
+    next = `sarah.jenkins+${Math.floor(1000 + Math.random() * 9000)}@northstardental.example`;
+  } while (next === previous);
+  return next;
+}
+
 const PRESETS: PresetConfig[] = [
   {
     key: "valid",
@@ -357,10 +367,12 @@ export function LiveProof() {
   const [result, setResult] = useState<ProofResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [sessionRuns, setSessionRuns] = useState<number>(0);
-  const [lastValidEmail, setLastValidEmail] = useState<string>(
-    DEFAULT_LEAD.email
-  );
   const [lastValidLead, setLastValidLead] = useState(DEFAULT_LEAD);
+  // Remembers the exact unique email used by New High-Intent Lead so
+  // Duplicate Lead Click can reuse it and hit EC2's 10-minute dedupe cache.
+  const [rememberedLeadEmail, setRememberedLeadEmail] = useState<string | null>(
+    null
+  );
 
   const executeWorkflow = useCallback(
     async (payload: {
@@ -396,7 +408,7 @@ export function LiveProof() {
           setResult(data);
           setSessionRuns((prev) => prev + 1);
           if (res.status === 200 && payload.mode === "normal" && payload.email) {
-            setLastValidEmail(payload.email);
+            setRememberedLeadEmail((prev) => prev ?? payload.email);
             setLastValidLead({
               clientAccount: payload.clientAccount,
               leadName: payload.leadName,
@@ -425,18 +437,25 @@ export function LiveProof() {
     const presetParam = params.get("preset") as PresetKey | null;
     if (presetParam && PRESETS.some((p) => p.key === presetParam)) {
       const p = PRESETS.find((x) => x.key === presetParam)!;
+      const isSeededNormal = p.key === "valid" || p.key === "duplicate";
+      const resolvedEmail = isSeededNormal
+        ? createUniqueLeadEmail(null)
+        : p.email;
+      if (isSeededNormal) {
+        setRememberedLeadEmail(resolvedEmail);
+      }
       setActivePreset(p.key);
       setMode(p.mode);
       setClientAccount(p.clientAccount);
       setLeadName(p.leadName);
-      setEmail(p.email);
+      setEmail(resolvedEmail);
       setPhone(p.phone);
       setAdSource(p.adSource);
       setMonthlyAdBudget(p.monthlyAdBudget);
       void executeWorkflow({
         clientAccount: p.clientAccount,
         leadName: p.leadName,
-        email: p.email,
+        email: resolvedEmail,
         phone: p.phone,
         adSource: p.adSource,
         monthlyAdBudget: p.monthlyAdBudget,
@@ -449,26 +468,65 @@ export function LiveProof() {
     setActivePreset(preset.key);
     setMode(preset.mode);
 
-    const nextPayload =
-      preset.key === "duplicate"
-        ? {
-            clientAccount: lastValidLead.clientAccount,
-            leadName: lastValidLead.leadName,
-            email: lastValidEmail,
-            phone: lastValidLead.phone,
-            adSource: lastValidLead.adSource,
-            monthlyAdBudget: lastValidLead.monthlyAdBudget,
-            mode: preset.mode,
-          }
-        : {
-            clientAccount: preset.clientAccount,
-            leadName: preset.leadName,
-            email: preset.email,
-            phone: preset.phone,
-            adSource: preset.adSource,
-            monthlyAdBudget: preset.monthlyAdBudget,
-            mode: preset.mode,
-          };
+    let nextPayload: {
+      clientAccount: string;
+      leadName: string;
+      email: string;
+      phone: string;
+      adSource: string;
+      monthlyAdBudget: string;
+      mode: ProofMode;
+    };
+
+    if (preset.key === "valid") {
+      const uniqueEmail = createUniqueLeadEmail(rememberedLeadEmail);
+      setRememberedLeadEmail(uniqueEmail);
+      nextPayload = {
+        clientAccount: preset.clientAccount,
+        leadName: preset.leadName,
+        email: uniqueEmail,
+        phone: preset.phone,
+        adSource: preset.adSource,
+        monthlyAdBudget: preset.monthlyAdBudget,
+        mode: preset.mode,
+      };
+    } else if (preset.key === "duplicate") {
+      if (rememberedLeadEmail) {
+        nextPayload = {
+          clientAccount: lastValidLead.clientAccount,
+          leadName: lastValidLead.leadName,
+          email: rememberedLeadEmail,
+          phone: lastValidLead.phone,
+          adSource: lastValidLead.adSource,
+          monthlyAdBudget: lastValidLead.monthlyAdBudget,
+          mode: preset.mode,
+        };
+      } else {
+        // No New High-Intent Lead run yet: run a clean unique lead (and
+        // remember it) so the next Duplicate Lead Click is caught by EC2.
+        const uniqueEmail = createUniqueLeadEmail(null);
+        setRememberedLeadEmail(uniqueEmail);
+        nextPayload = {
+          clientAccount: preset.clientAccount,
+          leadName: preset.leadName,
+          email: uniqueEmail,
+          phone: preset.phone,
+          adSource: preset.adSource,
+          monthlyAdBudget: preset.monthlyAdBudget,
+          mode: "normal",
+        };
+      }
+    } else {
+      nextPayload = {
+        clientAccount: preset.clientAccount,
+        leadName: preset.leadName,
+        email: preset.email,
+        phone: preset.phone,
+        adSource: preset.adSource,
+        monthlyAdBudget: preset.monthlyAdBudget,
+        mode: preset.mode,
+      };
+    }
 
     setClientAccount(nextPayload.clientAccount);
     setLeadName(nextPayload.leadName);
